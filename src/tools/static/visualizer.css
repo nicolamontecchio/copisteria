@@ -6,11 +6,20 @@ header b { font-size:15px }  header span { color:var(--muted); margin-left:12px 
 #pane { flex:1; overflow:auto; }
 #stage { position:relative; display:inline-block; min-width:100%; }
 #stage img { display:block; width:100%; }
+#hm { position:absolute; left:0; top:0; display:none; image-rendering:auto; pointer-events:none; }
 #ov { position:absolute; left:0; top:0; width:100%; height:100%; }
 rect { fill:none; stroke-width:2; vector-effect:non-scaling-stroke; pointer-events:stroke; cursor:pointer }
 #side { width:260px; overflow:auto; border-left:1px solid #ddd; padding:8px 10px; flex:none }
 #side .all { display:flex; gap:8px; margin-bottom:8px }
 #side button { font:12px system-ui; }
+#hmPanel { border-bottom:1px solid #ddd; padding-bottom:10px; margin-bottom:10px; }
+#hmPanel h4 { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+#hmPanel .row { display:flex; align-items:center; gap:6px; margin:5px 0; font-size:12px; }
+#hmPanel .row select { flex:1; min-width:0; font:12px ui-monospace,monospace; }
+#hmPanel .row.hmc select { flex:1; }
+#hmPanel .row.sl input { flex:1; min-width:0; }
+#hmPanel .row.sl span { width:36px; text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; }
+#hmPanel #hmInfo { margin-top:6px; color:var(--muted); font:11px ui-monospace,monospace; line-height:1.4; word-break:break-word; }
 label.cls { display:flex; align-items:center; gap:6px; padding:1px 0; cursor:pointer;
   font:12px ui-monospace,monospace; white-space:nowrap }
 label.cls input { margin:0 }

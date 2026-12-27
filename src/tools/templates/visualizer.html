@@ -4,8 +4,31 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='visualizer.css') }}"></head><body>
 <header><b>{{ title }}</b><span>{{ n }} detections, {{ m }} classes &mdash; hover a box for class and
 confidence</span></header>
-<div class="wrap"><div id="pane"><div id="stage"><img id="img" src="/image"><svg id="ov"></svg></div></div>
-<div id="side"><div class="all"><button id="on">show all</button><button id="off">hide all</button></div>
+<div class="wrap"><div id="pane"><div id="stage"><img id="img" src="/image"><canvas id="hm"></canvas><svg id="ov"></svg></div></div>
+<div id="side">
+{% if data.get('heatmap') %}
+<div id="hmPanel">
+  <h4>Heatmap</h4>
+  <label class="row"><input type="checkbox" id="hmOn" checked> show heatmap overlay</label>
+  <div class="row"><select id="hmMode">
+    <option value="obj">objectness (dense)</option>
+    <option value="verified">verified max (all classes)</option>
+    <option value="class">class heatmap</option>
+  </select></div>
+  <div class="row hmc"><button id="hmPrev" title="previous class">&lsaquo;</button>
+    <select id="hmClass"></select>
+    <button id="hmNext" title="next class">&rsaquo;</button></div>
+  <label class="row sl">opacity <input type="range" id="hmOpacity" min="0" max="100" value="65"><span id="hmOpacityV">65%</span></label>
+  <label class="row sl">gamma <input type="range" id="hmGamma" min="10" max="300" value="60"><span id="hmGammaV">0.60</span></label>
+  <label class="row sl">min p <input type="range" id="hmThr" min="0" max="100" value="0"><span id="hmThrV">0.00</span></label>
+  <div class="row"><select id="hmCmap">
+    <option value="inferno">inferno</option><option value="viridis">viridis</option>
+    <option value="magma">magma</option><option value="gray">gray</option>
+  </select></div>
+  <div id="hmInfo"></div>
+</div>
+{% endif %}
+<div class="all"><button id="on">show all</button><button id="off">hide all</button></div>
 <div id="boxes"></div></div></div>
 <div id="tip"></div>
 <script>const DATA = {{ data | tojson }};</script>

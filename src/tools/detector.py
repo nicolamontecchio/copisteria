@@ -43,6 +43,10 @@ A record of each kind, from the test run:
 The ``detection`` list alone is the format the reader caches beside a page (``<stem>.dets_v7_<imgsz>.json``), which
 holds the list un-wrapped; saving this file's list under that name, from the same detector and size, lets
 copisteria read from it. ``src/tools/visualizer.py`` draws these boxes over the page in the browser.
+
+With ``--heatmap page.heatmap.npz`` the detector also saves its dense objectness heatmap (stride 4) and the gathered
+verifier's class posteriors at every objectness proposal, which feed the visualizer's heatmap overlay and the 270
+per-class heatmaps. The detections JSON then also records ``"heatmap": <absolute path>``.
 """
 from __future__ import annotations
 
@@ -62,11 +66,97 @@ from copisteria.detect import Detector, imgsz_for, measure_space, staff_space
 from copisteria.vocab import family
 
 
-def detect(png: Path):
+def _forward(det: Detector, arr):
+    """Padded model input -> (model output, H, W, h2, w2), without touching copisteria.detect.Detector."""
+    import math
+
+    torch = det.torch
+    h2, w2 = arr.shape
+    H, W = math.ceil(h2 / 32) * 32, math.ceil(w2 / 32) * 32
+    x = torch.ones(1, 1, H, W, device=det.device)
+    x[0, 0, :h2, :w2] = torch.from_numpy(arr).to(det.device)
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=det.device.startswith("cuda")):
+        o = det.model(x)
+    return o, H, W, h2, w2
+
+
+def _candidate_probs(det: Detector, o, thresh: float = 0.03):
+    """Verifier posteriors at every objectness peak (same peak search / verifier call as decode_out)."""
+    import torch
+    import torch.nn.functional as F
+
+    m = det.model
+    _, _, H, W = o["obj"].shape
+    obj = torch.sigmoid(o["obj"][0, 0].float())
+    pooled = F.max_pool2d(obj[None, None], 3, 1, 1)[0, 0]
+    obj = obj * (pooled == obj)
+    scores, idx = obj.reshape(-1).topk(min(m.k_infer, obj.numel()))
+    keep = scores > thresh * 0.5
+    scores, idx = scores[keep], idx[keep]
+    if len(idx) == 0:
+        return {"cy": torch.zeros(0, dtype=torch.long), "cx": torch.zeros(0, dtype=torch.long),
+                "obj": torch.zeros(0), "cls_p": torch.zeros(0, m.n_cls), "bg_p": torch.zeros(0)}
+    cy, cx = idx // W, idx % W
+    with torch.no_grad():
+        cls_logit, _, _, _ = m._run({k: v[:1] for k, v in o.items()}, cy[None], cx[None],
+                                    torch.zeros_like(cy)[None].bool())
+        p = torch.softmax(cls_logit[0].float(), -1)
+    return {"cy": cy, "cx": cx, "obj": scores.float(), "cls_p": p[:, :m.n_cls].detach(), "bg_p": p[:, m.n_cls]}
+
+
+def run_array_maps(det: Detector, arr, s: float, conf: float = 0.05, map_thresh: float = 0.03):
+    """Detections at ``conf`` plus dense objectness and the verifier's proposal/class probabilities.
+
+    Returned ``maps`` dict is what ``save_heatmaps`` writes:
+      obj        float16 [H/4, W/4] dense objectness probability, padded cells zeroed
+      cand_cy/cx int16 [n]          proposal peak cells (stride 4)
+      cand_obj   float16 [n]        objectness peak score
+      cand_cls_p float16 [n, 270]   verifier class posterior at each proposal
+      cand_bg_p  float16 [n]        verifier background probability at each proposal
+      cls_dense  float16 [C, H/4, W/4]  only for models with a dense per-class head
+      meta       JSON with stride, H/W, h2/w2, scale and classes
+    """
+    import json
+    import math
+
+    import numpy as np
+    import torch
+
+    o, H, W, h2, w2 = _forward(det, arr)
+    dets = det._records(det.M.decode(det.model, o, thresh=conf)[0], s)
+    maps: dict = {"stride": getattr(det.model, "stride", 4), "H": H, "W": W, "h2": h2, "w2": w2,
+                  "scale": float(s), "classes": list(det.classes)}
+    if "obj" in o and o["obj"] is not None:
+        obj = torch.sigmoid(o["obj"][0, 0].float()).cpu().numpy().astype(np.float16)
+        sh, sw = obj.shape
+        valid = np.zeros_like(obj, dtype=np.bool_)
+        valid[:math.ceil(h2 / maps["stride"]), :math.ceil(w2 / maps["stride"])] = True
+        maps["obj"] = np.where(valid, obj, np.float16(0))
+        if hasattr(det.model, "_run") and hasattr(det.model, "n_cls") and hasattr(det.model, "k_infer"):
+            c = _candidate_probs(det, o, thresh=map_thresh)
+            maps["cand_cy"] = c["cy"].cpu().numpy().astype(np.int16)
+            maps["cand_cx"] = c["cx"].cpu().numpy().astype(np.int16)
+            maps["cand_obj"] = c["obj"].cpu().numpy().astype(np.float16)
+            maps["cand_cls_p"] = c["cls_p"].cpu().numpy().astype(np.float16)
+            maps["cand_bg_p"] = c["bg_p"].cpu().numpy().astype(np.float16)
+    elif "hm" in o and o["hm"].shape[1] == len(det.classes):
+        hm = torch.sigmoid(o["hm"][0].float()).cpu().numpy()
+        maps["cls_dense"] = hm.astype(np.float16)
+        maps["obj"] = hm.max(0).astype(np.float16)
+    elif "dense" in o:
+        p = torch.softmax(o["dense"][0].float(), 0).cpu().numpy()
+        maps["cls_dense"] = p[:len(det.classes)].astype(np.float16)
+        maps["obj"] = (1.0 - p[-1]).astype(np.float16)
+    maps["meta"] = json.dumps({k: maps[k] for k in ("stride", "H", "W", "h2", "w2", "scale", "classes")})
+    return dets, maps
+
+
+def detect(png: Path, want_maps: bool = False):
     """The page's detections, exactly as the reader's cache holds them, plus the input size they were read at.
 
     Same reading as ``copisteria.pipeline.detections`` on an uncached page: the staff space from the ink, checked
-    against a first read at 2048 px, the page re-read at the size that puts that staff space at 10.6 px."""
+    against a first read at 2048 px, the page re-read at the size that puts that staff space at 10.6 px.
+    With ``want_maps`` returns ((detections, maps), imgsz), where maps came from ``run_array_maps`` above."""
     from copisteria.vision.page.scan import from_png
     from copisteria.vision.page.staves import find_staves
 
@@ -75,12 +165,26 @@ def detect(png: Path):
     det = Detector()
     im = Image.open(png)
     arr, s = det.prepare(im, 2048)
-    first = det.run_array(arr, s)
+    if want_maps:
+        first, first_maps = run_array_maps(det, arr, s)
+    else:
+        first = det.run_array(arr, s)
     imgsz = imgsz_for(staff_space(ink, measure_space(first)), max(im.width, im.height))
     if imgsz == 2048:
-        return first, imgsz
+        return ((first, first_maps) if want_maps else first), imgsz
     arr, s = det.prepare(im, imgsz)
-    return det.run_array(arr, s), imgsz
+    if not want_maps:
+        return det.run_array(arr, s), imgsz
+    return run_array_maps(det, arr, s), imgsz
+
+
+def save_heatmaps(path: Path, maps: dict, extra: dict) -> None:
+    """Write a run_array_maps result as a compressed .npz with its metadata as JSON under ``meta``."""
+    meta = json.loads(maps["meta"])
+    meta.update(extra)
+    arrays = {k: v for k, v in maps.items() if k not in ("meta", "classes")}
+    import numpy as np
+    np.savez_compressed(path, meta=json.dumps(meta), **arrays)
 
 
 def main(argv=None):
@@ -89,6 +193,7 @@ def main(argv=None):
                                              "<stem>.dets_v7_<imgsz>.json cache).")
     ap.add_argument("image", help="the page to run the detector over (png)")
     ap.add_argument("--out", "-o", required=True, help="where to write the detections JSON")
+    ap.add_argument("--heatmap", metavar="NPZ", help="also write the objectness / per-class proposal heatmaps here")
     a = ap.parse_args(argv)
 
     png = Path(a.image)
@@ -98,9 +203,27 @@ def main(argv=None):
         sys.exit(f"{out}: the output is a directory")
     if not out.parent.is_dir():
         sys.exit(f"{out.parent}: no such directory for the output file")
+    hm = Path(a.heatmap) if a.heatmap else None
+    if hm is not None:
+        if hm.is_dir():
+            sys.exit(f"{hm}: the output is a directory")
+        if not hm.parent.is_dir():
+            sys.exit(f"{hm.parent}: no such directory for the heatmap file")
 
-    dets, imgsz = detect(png)
-    out.write_text(json.dumps({"detection": dets, "input_path": str(png.resolve())}, indent=2))
+    if hm is not None:
+        (dets, maps), imgsz = detect(png, want_maps=True)
+        im = Image.open(png)
+        extra = {"imgsz": imgsz, "page_w": im.width, "page_h": im.height, "input_path": str(png.resolve())}
+        save_heatmaps(hm, maps, extra)
+        payload = {"detection": dets, "input_path": str(png.resolve()), "heatmap": str(hm.resolve())}
+        meta = json.loads(maps["meta"])
+        ncand = len(maps.get("cand_obj", []))
+        print(f"heatmaps: objectness {maps.get('obj', []).shape} + {ncand} proposals over "
+              f"{len(meta['classes'])} classes -> {hm}", file=sys.stderr)
+    else:
+        dets, imgsz = detect(png)
+        payload = {"detection": dets, "input_path": str(png.resolve())}
+    out.write_text(json.dumps(payload, indent=2))
     fams = len({family(r["cls"]) for r in dets})
     print(f"{png.name}: {len(dets)} detections in {fams} families (read at {imgsz} px) -> {out}", file=sys.stderr)
 

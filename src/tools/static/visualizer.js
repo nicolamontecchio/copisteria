@@ -1,11 +1,20 @@
-// The detections page of src/tools/visualizer.py: the boxes over the image, their hover, the class checkboxes.
+// The detections page of src/tools/visualizer.py: the boxes over the image, their hover, the class checkboxes,
+// and the optional heatmap overlay (dense objectness + 270 per-class proposal heatmaps from the detector).
 // DATA holds what the template rendered: syms (a row of [class index, conf, x0, y0, x1, y1] per detection, in the
-// file's order), classes, cols (a colour per class), counts.
+// file's order), classes, cols (a colour per class), counts, and optionally heatmap metadata.
 const S = DATA.syms, C = DATA.classes, P = DATA.cols, K = DATA.counts;
 const NS = 'http://www.w3.org/2000/svg';
 const ov = document.getElementById('ov'), tip = document.getElementById('tip'), img = document.getElementById('img');
-const rects = {}, checks = {};                         // per class: its rects and its checkbox
+const stage = document.getElementById('stage');
+const rects = {}, checks = {}, visible = [];           // per class: its rects, its checkbox, shown?
+for (let i = 0; i < C.length; i++) visible[i] = true;
 let hot = null;
+
+function syncOv() {                                   // hide the whole overlay when no class is shown
+  const any = visible.some(Boolean);
+  ov.style.display = any ? '' : 'none';
+  ov.style.visibility = any ? 'visible' : 'hidden';
+}
 
 function draw() {
   ov.setAttribute('viewBox', '0 0 ' + img.naturalWidth + ' ' + img.naturalHeight);
@@ -14,16 +23,19 @@ function draw() {
     r.setAttribute('x', s[2]); r.setAttribute('y', s[3]);
     r.setAttribute('width', s[4] - s[2]); r.setAttribute('height', s[5] - s[3]);
     r.setAttribute('stroke', P[s[0]]);
+    if (!visible[s[0]]) r.style.display = 'none';
     r.addEventListener('mouseenter', () => show(r, s));
     r.addEventListener('mouseleave', hide);
     ov.appendChild(r);
     (rects[s[0]] = rects[s[0]] || []).push(r);
   }
+  syncOv();
 }
 
 function show(r, s) {                                 // class and confidence, beside the box
   if (hot) hot.setAttribute('stroke-width', 2);
   hot = r; r.setAttribute('stroke-width', 4);
+  tip.dataset.src = 'box';
   tip.textContent = C[s[0]] + '   conf ' + s[1];
   tip.style.display = 'block';
   const b = r.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
@@ -32,8 +44,16 @@ function show(r, s) {                                 // class and confidence, b
   tip.style.left = x + 'px';  tip.style.top = y + 'px';
 }
 
-function hide() { tip.style.display = 'none'; if (hot) { hot.setAttribute('stroke-width', 2); hot = null; } }
-function on(i, v) { if (!v) hide(); for (const r of rects[i] || []) r.style.display = v ? '' : 'none'; }
+function hide() { tip.style.display = 'none'; tip.dataset.src = ''; if (hot) { hot.setAttribute('stroke-width', 2); hot = null; } }
+function on(i, v) {
+  visible[i] = !!v;
+  if (!v) hide();
+  for (const r of rects[i] || []) {
+    r.style.display = v ? '' : 'none';
+    if (v) r.removeAttribute('display'); else r.setAttribute('display', 'none');
+  }
+  syncOv();
+}
 
 for (let i = 0; i < C.length; i++) {                  // one checkbox per class, all checked to start
   const lab = document.createElement('label'); lab.className = 'cls';
@@ -49,4 +69,166 @@ for (let i = 0; i < C.length; i++) {                  // one checkbox per class,
 function all(v) { for (let i = 0; i < C.length; i++) { checks[i].checked = v; on(i, v); } }
 document.getElementById('on').onclick = () => all(true);
 document.getElementById('off').onclick = () => all(false);
-if (img.complete) draw(); else img.addEventListener('load', draw);
+
+// ------------------------------------------------------------------------------------------------------ heatmap
+const HMD = DATA.heatmap || null;
+const hmCanvas = document.getElementById('hm');
+let HM = HMD ? {mode: 'obj', cls: 0, on: true, opacity: 0.65, gamma: 0.6, thr: 0.0, cmap: 'inferno'} : null;
+let hmCur = null, hmReq = 0;
+const hmCache = {};
+
+const CMAP_STOPS = {
+  inferno: [[0, 0, 4], [40, 11, 84], [101, 21, 110], [159, 42, 99], [212, 72, 66],
+            [245, 125, 21], [250, 193, 39], [252, 255, 164]],
+  viridis: [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]],
+  magma:   [[0, 0, 4], [28, 16, 68], [79, 18, 123], [129, 37, 129], [181, 54, 122],
+            [229, 80, 100], [251, 135, 97], [254, 194, 135], [252, 253, 191]],
+  gray:    [[0, 0, 0], [255, 255, 255]],
+};
+const luts = {};
+function lut(name) {
+  if (luts[name]) return luts[name];
+  const st = CMAP_STOPS[name] || CMAP_STOPS.inferno, out = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255 * (st.length - 1), j = Math.min(st.length - 2, Math.floor(t)), f = t - j;
+    for (let k = 0; k < 3; k++) out[i * 3 + k] = Math.round(st[j][k] + (st[j + 1][k] - st[j][k]) * f);
+  }
+  luts[name] = out;
+  return out;
+}
+
+function hmUrl() {
+  if (!HM) return null;
+  if (HM.mode === 'obj') return '/heatmap/obj.png';
+  if (HM.mode === 'verified') return '/heatmap/verified.png';
+  return '/heatmap/class/' + HM.cls + '.png';
+}
+
+function hmLabel() {
+  if (HM.mode === 'obj') return 'objectness (dense)';
+  if (HM.mode === 'verified') return 'verified max (all classes)';
+  return 'class: ' + (HMD.classes[HM.cls] || HM.cls);
+}
+
+function resizeHM() {
+  if (!HMD || !img.naturalWidth) return;
+  const pw = img.naturalWidth || HMD.page_w || 1, ph = img.naturalHeight || HMD.page_h || 1;
+  const w = (HMD.cw * HMD.stride / HMD.scale) / pw * 100;
+  const h = (HMD.ch * HMD.stride / HMD.scale) / ph * 100;
+  hmCanvas.style.width = w + '%';
+  hmCanvas.style.height = h + '%';
+}
+
+function paintHM() {
+  if (!HM || !HM.on || !hmCur) { hmCanvas.style.display = 'none'; return; }
+  const {grid, cw, ch} = hmCur;
+  hmCanvas.width = cw; hmCanvas.height = ch;
+  hmCanvas.style.display = 'block';
+  resizeHM();
+  const ctx = hmCanvas.getContext('2d');
+  const out = ctx.createImageData(cw, ch), lutc = lut(HM.cmap);
+  const alpha = Math.round(255 * HM.opacity);
+  for (let i = 0; i < grid.length; i++) {
+    const v = grid[i] / 255;
+    if (v <= 0 || v < HM.thr) continue;
+    const g = Math.min(1, Math.pow(v, HM.gamma)), c = Math.min(255, Math.round(g * 255));
+    const o = i * 4, l = c * 3;
+    out.data[o] = lutc[l]; out.data[o + 1] = lutc[l + 1]; out.data[o + 2] = lutc[l + 2];
+    out.data[o + 3] = alpha;
+  }
+  ctx.putImageData(out, 0, 0);
+}
+
+function updateHMInfo() {
+  if (!HMD || !HM) return;
+  const el = document.getElementById('hmInfo');
+  if (el) el.textContent = hmLabel() + ' · ' + HMD.cw + '×' + HMD.ch + ' cells' +
+    (HMD.has_verified ? ' · ' + HMD.n_cand + ' proposals' : '');
+}
+
+function loadHM() {
+  if (!HM || !HMD) return;
+  const url = hmUrl(), token = ++hmReq;
+  if (hmCache[url]) { hmCur = hmCache[url]; paintHM(); updateHMInfo(); return; }
+  const im = new Image();
+  im.onload = () => {
+    if (token !== hmReq) return;
+    const c = document.createElement('canvas'); c.width = HMD.cw; c.height = HMD.ch;
+    const x = c.getContext('2d'); x.drawImage(im, 0, 0, HMD.cw, HMD.ch);
+    const d = x.getImageData(0, 0, HMD.cw, HMD.ch).data;
+    const grid = new Uint8ClampedArray(HMD.cw * HMD.ch);
+    for (let i = 0; i < grid.length; i++) grid[i] = d[i * 4];     // the PNG is single-channel grayscale
+    const rec = {grid, cw: HMD.cw, ch: HMD.ch};
+    hmCache[url] = rec; hmCur = rec;
+    paintHM(); updateHMInfo();
+  };
+  im.src = url;
+}
+
+function hmValueAt(clientX, clientY) {
+  if (!HM || !HM.on || !hmCur || !img.naturalWidth) return null;
+  const b = img.getBoundingClientRect();
+  if (clientX < b.left || clientX > b.right || clientY < b.top || clientY > b.bottom) return null;
+  const x = (clientX - b.left) / b.width * img.naturalWidth;
+  const y = (clientY - b.top) / b.height * img.naturalHeight;
+  const cx = Math.floor(x * HMD.scale / HMD.stride), cy = Math.floor(y * HMD.scale / HMD.stride);
+  if (cx < 0 || cy < 0 || cx >= hmCur.cw || cy >= hmCur.ch) return null;
+  return {cx, cy, val: hmCur.grid[cy * hmCur.cw + cx] / 255};
+}
+
+if (HMD && HM) {
+  const mode = document.getElementById('hmMode'), sel = document.getElementById('hmClass');
+  for (let i = 0; i < HMD.classes.length; i++) {
+    const o = document.createElement('option'); o.value = i; o.textContent = HMD.classes[i];
+    sel.appendChild(o);
+  }
+  if (!HMD.has_verified) {
+    mode.querySelector('option[value="verified"]').disabled = true;
+    mode.querySelector('option[value="class"]').disabled = true;
+    sel.disabled = true;
+  }
+  const setMode = (m) => {
+    if (!HMD.has_verified && m !== 'obj') m = 'obj';
+    HM.mode = m; mode.value = m; loadHM();
+  };
+  document.getElementById('hmOn').onchange = (e) => { HM.on = e.target.checked; paintHM(); };
+  mode.onchange = () => setMode(mode.value);
+  sel.onchange = () => { HM.cls = Number(sel.value); setMode('class'); };
+  const stepCls = (d) => {
+    if (!HMD.has_verified || !HMD.n_classes) return;
+    HM.cls = (HM.cls + d + HMD.n_classes) % HMD.n_classes;
+    sel.value = HM.cls; setMode('class');
+  };
+  document.getElementById('hmPrev').onclick = () => stepCls(-1);
+  document.getElementById('hmNext').onclick = () => stepCls(1);
+  document.getElementById('hmOpacity').oninput = (e) => {
+    HM.opacity = Number(e.target.value) / 100;
+    document.getElementById('hmOpacityV').textContent = e.target.value + '%'; paintHM();
+  };
+  document.getElementById('hmGamma').oninput = (e) => {
+    HM.gamma = Number(e.target.value) / 100;
+    document.getElementById('hmGammaV').textContent = HM.gamma.toFixed(2); paintHM();
+  };
+  document.getElementById('hmThr').oninput = (e) => {
+    HM.thr = Number(e.target.value) / 100;
+    document.getElementById('hmThrV').textContent = HM.thr.toFixed(2); paintHM();
+  };
+  document.getElementById('hmCmap').onchange = (e) => { HM.cmap = e.target.value; paintHM(); };
+  stage.addEventListener('mousemove', (e) => {
+    if (hot) return;
+    const v = hmValueAt(e.clientX, e.clientY);
+    if (!v) { if (tip.dataset.src === 'hm') hide(); return; }
+    tip.dataset.src = 'hm';
+    tip.textContent = hmLabel() + '   p ' + v.val.toFixed(3) + '   cell ' + v.cx + ',' + v.cy;
+    tip.style.display = 'block';
+    let x = e.clientX + 12, y = e.clientY + 12;
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    if (x + w > innerWidth - 4) x = Math.max(4, e.clientX - w - 12);
+    if (y + h > innerHeight - 4) y = Math.max(4, e.clientY - h - 12);
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  });
+  stage.addEventListener('mouseleave', () => { if (tip.dataset.src === 'hm') hide(); });
+  addEventListener('resize', resizeHM);
+}
+
+if (img.complete) { draw(); loadHM(); } else img.addEventListener('load', () => { draw(); loadHM(); });
