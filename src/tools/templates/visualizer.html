@@ -6,6 +6,16 @@
 confidence</span></header>
 <div class="wrap"><div id="pane"><div id="stage"><img id="img" src="/image"><canvas id="hm"></canvas><svg id="ov"></svg></div></div>
 <div id="side">
+<div id="zoomPanel">
+  <h4>Zoom</h4>
+  <div class="row zr">
+    <button id="zoomOut" title="zoom out (-)">&minus;</button>
+    <input type="range" id="zoomRange" min="25" max="400" step="5" value="100">
+    <button id="zoomIn" title="zoom in (+)">+</button>
+    <span id="zoomV">100%</span>
+  </div>
+  <div class="row"><button id="zoomFit" title="fit page width (0)">fit</button><span class="zhint">ctrl / &#8984; + wheel zooms at cursor</span></div>
+</div>
 {% if data.get('heatmap') %}
 <div id="hmPanel">
   <h4>Heatmap</h4>

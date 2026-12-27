@@ -70,6 +70,52 @@ function all(v) { for (let i = 0; i < C.length; i++) { checks[i].checked = v; on
 document.getElementById('on').onclick = () => all(true);
 document.getElementById('off').onclick = () => all(false);
 
+// --------------------------------------------------------------------------------------------------------- zoom
+const pane = document.getElementById('pane');
+const zoomRange = document.getElementById('zoomRange'), zoomV = document.getElementById('zoomV');
+const zoomIn = document.getElementById('zoomIn'), zoomOut = document.getElementById('zoomOut');
+const ZMIN = 0.25, ZMAX = 4;
+let zoom = 1;
+
+function setZoom(z, cx, cy) {
+  z = Math.min(ZMAX, Math.max(ZMIN, z));
+  if (Math.abs(z - zoom) < 1e-4) return;
+  const pr = pane.getBoundingClientRect(), sr = stage.getBoundingClientRect();
+  if (cx === undefined) cx = pr.left + pane.clientWidth / 2;
+  if (cy === undefined) cy = pr.top + pane.clientHeight / 2;
+  const fx = sr.width ? (cx - sr.left) / sr.width : 0;
+  const fy = sr.height ? (cy - sr.top) / sr.height : 0;
+  zoom = z;
+  stage.style.width = (zoom * 100) + '%';
+  const pct = Math.round(zoom * 100);
+  zoomRange.value = pct;
+  zoomV.textContent = pct + '%';
+  zoomOut.disabled = zoom <= ZMIN + 1e-4;
+  zoomIn.disabled = zoom >= ZMAX - 1e-4;
+  const nr = stage.getBoundingClientRect();
+  pane.scrollLeft += (nr.left + fx * nr.width) - cx;
+  pane.scrollTop += (nr.top + fy * nr.height) - cy;
+}
+const zoomBy = (f, cx, cy) => setZoom(zoom * f, cx, cy);
+zoomIn.onclick = () => zoomBy(1.25);
+zoomOut.onclick = () => zoomBy(0.8);
+document.getElementById('zoomFit').onclick = () => setZoom(1);
+zoomRange.oninput = (e) => setZoom(Number(e.target.value) / 100);
+pane.addEventListener('wheel', (e) => {
+  if (!e.ctrlKey && !e.metaKey) return;
+  e.preventDefault();
+  zoomBy(Math.exp(-e.deltaY * 0.002), e.clientX, e.clientY);
+}, {passive: false});
+addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA')) return;
+  if (e.key === '+' || e.key === '=') { zoomBy(1.25); e.preventDefault(); }
+  else if (e.key === '-' || e.key === '_') { zoomBy(0.8); e.preventDefault(); }
+  else if (e.key === '0') { setZoom(1); e.preventDefault(); }
+});
+zoomOut.disabled = false;
+
 // ------------------------------------------------------------------------------------------------------ heatmap
 const HMD = DATA.heatmap || null;
 const hmCanvas = document.getElementById('hm');
