@@ -24,15 +24,28 @@ with an opacity/colormap/threshold control and a selector for every class.
 
 Needs flask: pip install -e ".[tools]".
 """
+
 from __future__ import annotations
 
 import argparse
 import io
 import json
 import math
+import socket
 import sys
+import threading
+import time
+import webbrowser
 from collections import Counter
 from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+try:
+    from flask import Flask, Response, abort, render_template, request, send_file
+except ImportError:
+    Flask = Response = abort = render_template = request = send_file = None
 
 try:
     import copisteria  # noqa: F401  (installed editable, per the README)
@@ -96,12 +109,11 @@ def load(dets_json: Path):
     d = json.loads(dets_json.read_text())
     if isinstance(d, dict):
         return d["detection"], Path(d.get("input_path", ""))
-    return d, None                                     # the bare reader-cache list: no path in it
+    return d, None  # the bare reader-cache list: no path in it
 
 
 def load_heatmap(path: Path):
     """Load a detector heatmap .npz -> (meta dict, maps dict of arrays)."""
-    import numpy as np
     z = np.load(path)
     meta = json.loads(str(z["meta"]))
     maps = {k: z[k] for k in z.files if k != "meta"}
@@ -119,8 +131,6 @@ class HeatmapMaps:
     """
 
     def __init__(self, meta: dict, maps: dict):
-        import numpy as np
-        self.np = np
         self.meta, self.maps = meta, maps
         self.stride = int(meta.get("stride", 4))
         self.H, self.W = int(meta["H"]), int(meta["W"])
@@ -129,7 +139,9 @@ class HeatmapMaps:
         self.classes = list(meta.get("classes", []))
         self.ch = math.ceil(self.h2 / self.stride)
         self.cw = math.ceil(self.w2 / self.stride)
-        self.has_dense = "cls_dense" in maps and maps["cls_dense"].shape[0] == len(self.classes)
+        self.has_dense = "cls_dense" in maps and maps["cls_dense"].shape[0] == len(
+            self.classes
+        )
         self.has_cands = "cand_cls_p" in maps
         # keep candidate peaks inside the valid, unpadded page area
         if self.has_cands:
@@ -139,7 +151,6 @@ class HeatmapMaps:
 
     def grid(self, kind: str, cls: int = 0):
         """float32 [ch, cw] probability grid for 'obj', 'verified' or class index ``cls``."""
-        import numpy as np
         key = (kind, cls)
         if key in self._cache:
             return self._cache[key]
@@ -154,7 +165,7 @@ class HeatmapMaps:
                 g = dense.max(0)
             else:
                 g = dense[cls]
-            g = np.asarray(g[:self.ch, :self.cw], np.float32)
+            g = np.asarray(g[: self.ch, : self.cw], np.float32)
         elif self.has_cands and kind in ("verified", "cls"):
             g = np.zeros((self.ch, self.cw), np.float32)
             cy = self.maps["cand_cy"][self.valid].astype(np.int64)
@@ -172,8 +183,6 @@ class HeatmapMaps:
         return g
 
     def png(self, kind: str, cls: int = 0) -> bytes:
-        import numpy as np
-        from PIL import Image
         key = ("png", kind, cls)
         if key in self._cache:
             return self._cache[key]
@@ -187,20 +196,25 @@ class HeatmapMaps:
 
     def data(self) -> dict:
         """Metadata the browser needs to place the canvas and populate the class selector."""
-        return {"classes": self.classes, "n_classes": len(self.classes),
-                "stride": self.stride, "scale": self.scale, "cw": self.cw, "ch": self.ch,
-                "h2": self.h2, "w2": self.w2, "page_w": self.meta.get("page_w"),
-                "page_h": self.meta.get("page_h"), "has_dense": self.has_dense,
-                "has_verified": bool(self.has_dense or self.has_cands),
-                "n_cand": int(self.valid.sum()) if self.has_cands else 0}
+        return {
+            "classes": self.classes,
+            "n_classes": len(self.classes),
+            "stride": self.stride,
+            "scale": self.scale,
+            "cw": self.cw,
+            "ch": self.ch,
+            "h2": self.h2,
+            "w2": self.w2,
+            "page_w": self.meta.get("page_w"),
+            "page_h": self.meta.get("page_h"),
+            "has_dense": self.has_dense,
+            "has_verified": bool(self.has_dense or self.has_cands),
+            "n_cand": int(self.valid.sum()) if self.has_cands else 0,
+        }
 
 
 def open_browser(port: int, timeout: float = 15.0):
     """Open the page in the default browser (stdlib webbrowser) once the server accepts connections on ``port``."""
-    import socket
-    import threading
-    import time
-    import webbrowser
 
     def wait():
         t0 = time.monotonic()
@@ -216,16 +230,19 @@ def open_browser(port: int, timeout: float = 15.0):
 
 
 def main(argv=None):
-    try:
-        from flask import Flask, Response, abort, render_template, request, send_file
-    except ImportError:
+    if Flask is None:
         sys.exit('the visualizer needs flask: pip install -e ".[tools]"')
 
-    ap = argparse.ArgumentParser(description="Show a detections JSON (src/tools/detector.py's output) in the "
-                                             "browser: the page with its boxes overlaid and a checkbox per class.")
+    ap = argparse.ArgumentParser(
+        description="Show a detections JSON (src/tools/detector.py's output) in the "
+        "browser: the page with its boxes overlaid and a checkbox per class."
+    )
     ap.add_argument("detections", help="the detections JSON to show")
     ap.add_argument("--image", help="the page image (default: the JSON's input_path)")
-    ap.add_argument("--heatmap", help="the .npz written by detector.py --heatmap (default: the path recorded in the JSON)")
+    ap.add_argument(
+        "--heatmap",
+        help="the .npz written by detector.py --heatmap (default: the path recorded in the JSON)",
+    )
     ap.add_argument("--port", type=int, default=5000)
     a = ap.parse_args(argv)
 
@@ -233,10 +250,18 @@ def main(argv=None):
     if not dj.is_file():
         sys.exit(f"{dj}: no such file")
     raw = json.loads(dj.read_text())
-    manifest = raw if isinstance(raw, dict) and raw.get("kind") == "copisteria.detector.pages" else None
+    manifest = (
+        raw
+        if isinstance(raw, dict) and raw.get("kind") == "copisteria.detector.pages"
+        else None
+    )
     if manifest and (a.image or a.heatmap):
-        ap.error("--image/--heatmap are page-specific; use the paths recorded in the manifest")
-    page_rows = sorted(manifest["pages"], key=lambda r: int(r["page"])) if manifest else []
+        ap.error(
+            "--image/--heatmap are page-specific; use the paths recorded in the manifest"
+        )
+    page_rows = (
+        sorted(manifest["pages"], key=lambda r: int(r["page"])) if manifest else []
+    )
     usable_rows = [r for r in page_rows if not r.get("error") and r.get("detections")]
     page_by_no = {int(r["page"]): r for r in page_rows}
     default_page = int(usable_rows[0]["page"]) if usable_rows else 1
@@ -261,7 +286,9 @@ def main(argv=None):
         if manifest:
             det_path = resolve_entry_path(row["detections"])
             recs, src = load(det_path)
-            image_path = resolve_entry_path(row.get("image", "")) if row.get("image") else src
+            image_path = (
+                resolve_entry_path(row.get("image", "")) if row.get("image") else src
+            )
             hm_path = resolve_entry_path(row["heatmap"]) if row.get("heatmap") else None
         else:
             recs, src = load(dj)
@@ -278,9 +305,12 @@ def main(argv=None):
         classes = sorted({r["cls"] for r in recs})
         cid = {c: i for i, c in enumerate(classes)}
         counts = Counter(r["cls"] for r in recs)
-        data = {"syms": [[cid[r["cls"]], r["conf"]] + list(r["xyxy"]) for r in recs],
-                "classes": classes, "counts": [counts[c] for c in classes],
-                "cols": [COLORS[c] for c in classes]}
+        data = {
+            "syms": [[cid[r["cls"]], r["conf"]] + list(r["xyxy"]) for r in recs],
+            "classes": classes,
+            "counts": [counts[c] for c in classes],
+            "cols": [COLORS[c] for c in classes],
+        }
         hmaps = None
         if hm_path is not None:
             if not hm_path.is_file():
@@ -290,24 +320,46 @@ def main(argv=None):
             data["heatmap"] = hmaps.data()
         return recs, image_path, hm_path, hmaps, data
 
-    app = Flask(__name__, template_folder=str(HERE / "templates"), static_folder=str(HERE / "static"))
+    app = Flask(
+        __name__,
+        template_folder=str(HERE / "templates"),
+        static_folder=str(HERE / "static"),
+    )
 
     @app.route("/")
     def index():
         row = selected_page()
         recs, image_path, hm_path, hmaps, data = page_resources(row)
         page_no = int(row["page"]) if row else None
-        nav_pages = [{"page": int(r["page"]), "error": r.get("error")} for r in page_rows] if manifest else []
-        data["page_nav"] = {"current": page_no, "pages": nav_pages,
-                            "manifest": str(dj.resolve()),
-                            "total": int(manifest.get("page_count", len(nav_pages)))} if manifest else None
+        nav_pages = (
+            [{"page": int(r["page"]), "error": r.get("error")} for r in page_rows]
+            if manifest
+            else []
+        )
+        data["page_nav"] = (
+            {
+                "current": page_no,
+                "pages": nav_pages,
+                "manifest": str(dj.resolve()),
+                "total": int(manifest.get("page_count", len(nav_pages))),
+            }
+            if manifest
+            else None
+        )
         available = [p["page"] for p in nav_pages if not p["error"]]
         page_i = available.index(page_no) if page_no in available else 0
         prev_page = available[page_i - 1] if page_i > 0 else None
         next_page = available[page_i + 1] if page_i + 1 < len(available) else None
-        return render_template("visualizer.html", title=image_path.name, n=len(recs),
-                               m=len(data["classes"]), data=data, page_no=page_no,
-                               prev_page=prev_page, next_page=next_page)
+        return render_template(
+            "visualizer.html",
+            title=image_path.name,
+            n=len(recs),
+            m=len(data["classes"]),
+            data=data,
+            page_no=page_no,
+            prev_page=prev_page,
+            next_page=next_page,
+        )
 
     @app.route("/image")
     def img():
@@ -331,17 +383,29 @@ def main(argv=None):
     @app.route("/heatmap/class/<int:cidx>.png")
     def hm_class(cidx):
         _, _, _, hmaps, _ = page_resources(selected_page())
-        if hmaps is None or cidx < 0 or cidx >= len(hmaps.classes) or not hmaps.has_dense and not hmaps.has_cands:
+        if (
+            hmaps is None
+            or cidx < 0
+            or cidx >= len(hmaps.classes)
+            or not hmaps.has_dense
+            and not hmaps.has_cands
+        ):
             abort(404)
         return Response(hmaps.png("cls", cidx), mimetype="image/png")
 
     if manifest:
-        print(f"serving {len(usable_rows)} PDF pages from {dj} on http://127.0.0.1:{a.port}/", file=sys.stderr)
+        print(
+            f"serving {len(usable_rows)} PDF pages from {dj} on http://127.0.0.1:{a.port}/",
+            file=sys.stderr,
+        )
     else:
         recs, image_path, hm_path, hmaps, _ = page_resources(None)
         extra = f", heatmap {hm_path.name}" if hmaps is not None else ""
-        print(f"serving {dj.name} ({len(recs)} detections over {image_path.name}{extra}) "
-              f"on http://127.0.0.1:{a.port}/", file=sys.stderr)
+        print(
+            f"serving {dj.name} ({len(recs)} detections over {image_path.name}{extra}) "
+            f"on http://127.0.0.1:{a.port}/",
+            file=sys.stderr,
+        )
     open_browser(a.port)
     app.run(host="127.0.0.1", port=a.port)
 

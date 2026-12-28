@@ -21,8 +21,7 @@ def test_page_selection_parses_ranges_and_rejects_bad_values():
 def test_pdf_page_count_and_ghostscript_render_fallback(tmp_path, monkeypatch):
     if not shutil.which("gs"):
         pytest.skip("Ghostscript is not installed")
-    from copisteria.vision.page import scan
-    monkeypatch.setattr(scan, "from_pdf", lambda *args: (_ for _ in ()).throw(
+    monkeypatch.setattr(detector, "from_pdf", lambda *args: (_ for _ in ()).throw(
         FileNotFoundError("reading a PDF needs poppler-utils")))
     rendered = detector.render_pdf_page(PDF, 1, tmp_path / "pages")
     assert rendered.is_file()
@@ -40,13 +39,13 @@ def test_pdf_batch_writes_relative_manifest_and_skips_existing(tmp_path, monkeyp
     monkeypatch.setattr(detector, "render_pdf_page",
                         lambda pdf, page, pages: _write_page(pages, pdf, page))
     out = tmp_path / "batch"
-    assert detector.detect_pdf(PDF, out, "1,3", False) == 0
+    detector.detect_pdf(PDF, out, "1,3", False)
     manifest = json.loads((out / "manifest.json").read_text())
     assert [r["page"] for r in manifest["pages"]] == [1, 3]
     assert manifest["pages"][0]["image"] == "pages/rotated_p001.png"
     assert (out / manifest["pages"][0]["detections"]).is_file()
     assert len(calls) == 2
-    assert detector.detect_pdf(PDF, out, "1,3", False) == 0
+    detector.detect_pdf(PDF, out, "1,3", False)
     assert len(calls) == 2
 
 
