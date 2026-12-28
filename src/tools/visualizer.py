@@ -1,6 +1,7 @@
 """Serve a detections JSON as a web page: the scanned image with every box overlaid, and a checkbox per class.
 
     python src/tools/visualizer.py detections.json [--port 5000]
+    python src/tools/visualizer.py out/score/manifest.json [--port 5000]
 
 Reads the file written by ``src/tools/detector.py``: the ``detection`` list of records and the ``input_path`` of
 the page they came from (``--image`` overrides it when the page lives elsewhere; a bare reader-cache list, without
@@ -216,7 +217,7 @@ def open_browser(port: int, timeout: float = 15.0):
 
 def main(argv=None):
     try:
-        from flask import Flask, Response, abort, render_template, send_file
+        from flask import Flask, Response, abort, render_template, request, send_file
     except ImportError:
         sys.exit('the visualizer needs flask: pip install -e ".[tools]"')
 
@@ -231,63 +232,115 @@ def main(argv=None):
     dj = Path(a.detections)
     if not dj.is_file():
         sys.exit(f"{dj}: no such file")
-    recs, src = load(dj)
-    image = Path(a.image) if a.image else src
-    if image is None or not image.is_file():
-        sys.exit(f"{image}: the page image is not there (the JSON's input_path; give --image)")
+    raw = json.loads(dj.read_text())
+    manifest = raw if isinstance(raw, dict) and raw.get("kind") == "copisteria.detector.pages" else None
+    if manifest and (a.image or a.heatmap):
+        ap.error("--image/--heatmap are page-specific; use the paths recorded in the manifest")
+    page_rows = sorted(manifest["pages"], key=lambda r: int(r["page"])) if manifest else []
+    usable_rows = [r for r in page_rows if not r.get("error") and r.get("detections")]
+    page_by_no = {int(r["page"]): r for r in page_rows}
+    default_page = int(usable_rows[0]["page"]) if usable_rows else 1
 
-    classes = sorted({r["cls"] for r in recs})
-    cid = {c: i for i, c in enumerate(classes)}
-    cnt = Counter(r["cls"] for r in recs)
-    data = {"syms": [[cid[r["cls"]], r["conf"]] + list(r["xyxy"]) for r in recs],
-            "classes": classes, "counts": [cnt[c] for c in classes],
-            "cols": [COLORS[c] for c in classes]}
+    def selected_page():
+        if not manifest:
+            return None
+        try:
+            number = int(request.args.get("page", default_page))
+        except ValueError:
+            abort(404)
+        row = page_by_no.get(number)
+        if row is None or row.get("error") or not row.get("detections"):
+            abort(404)
+        return row
 
-    hm_path = Path(a.heatmap) if a.heatmap else None
-    if hm_path is None:
-        raw = json.loads(dj.read_text())
-        if isinstance(raw, dict) and raw.get("heatmap"):
-            hp = Path(raw["heatmap"])
-            hm_path = hp if hp.is_absolute() else dj.parent / hp
-    hmaps = None
-    if hm_path is not None:
-        if not hm_path.is_file():
-            sys.exit(f"{hm_path}: no such heatmap file (detector.py --heatmap writes it; give --heatmap)")
-        meta, arrays = load_heatmap(hm_path)
-        hmaps = HeatmapMaps(meta, arrays)
-        data["heatmap"] = hmaps.data()
+    def resolve_entry_path(value):
+        p = Path(value)
+        return p.resolve() if p.is_absolute() else (dj.parent / p).resolve()
+
+    def page_resources(row):
+        if manifest:
+            det_path = resolve_entry_path(row["detections"])
+            recs, src = load(det_path)
+            image_path = resolve_entry_path(row.get("image", "")) if row.get("image") else src
+            hm_path = resolve_entry_path(row["heatmap"]) if row.get("heatmap") else None
+        else:
+            recs, src = load(dj)
+            det_path = dj
+            image_path = Path(a.image).resolve() if a.image else src
+            if image_path is not None and not image_path.is_absolute():
+                image_path = resolve_entry_path(image_path)
+            hm_path = Path(a.heatmap).resolve() if a.heatmap else None
+            if hm_path is None and isinstance(raw, dict) and raw.get("heatmap"):
+                hp = Path(raw["heatmap"])
+                hm_path = resolve_entry_path(hp)
+        if image_path is None or not image_path.is_file():
+            raise FileNotFoundError(f"{image_path}: page image not found")
+        classes = sorted({r["cls"] for r in recs})
+        cid = {c: i for i, c in enumerate(classes)}
+        counts = Counter(r["cls"] for r in recs)
+        data = {"syms": [[cid[r["cls"]], r["conf"]] + list(r["xyxy"]) for r in recs],
+                "classes": classes, "counts": [counts[c] for c in classes],
+                "cols": [COLORS[c] for c in classes]}
+        hmaps = None
+        if hm_path is not None:
+            if not hm_path.is_file():
+                raise FileNotFoundError(f"{hm_path}: no such heatmap file")
+            meta, arrays = load_heatmap(hm_path)
+            hmaps = HeatmapMaps(meta, arrays)
+            data["heatmap"] = hmaps.data()
+        return recs, image_path, hm_path, hmaps, data
 
     app = Flask(__name__, template_folder=str(HERE / "templates"), static_folder=str(HERE / "static"))
 
     @app.route("/")
     def index():
-        return render_template("visualizer.html", title=image.name, n=len(recs), m=len(classes), data=data)
+        row = selected_page()
+        recs, image_path, hm_path, hmaps, data = page_resources(row)
+        page_no = int(row["page"]) if row else None
+        nav_pages = [{"page": int(r["page"]), "error": r.get("error")} for r in page_rows] if manifest else []
+        data["page_nav"] = {"current": page_no, "pages": nav_pages,
+                            "total": int(manifest.get("page_count", len(nav_pages)))} if manifest else None
+        available = [p["page"] for p in nav_pages if not p["error"]]
+        page_i = available.index(page_no) if page_no in available else 0
+        prev_page = available[page_i - 1] if page_i > 0 else None
+        next_page = available[page_i + 1] if page_i + 1 < len(available) else None
+        return render_template("visualizer.html", title=image_path.name, n=len(recs),
+                               m=len(data["classes"]), data=data, page_no=page_no,
+                               prev_page=prev_page, next_page=next_page)
 
     @app.route("/image")
     def img():
-        return send_file(image)
+        _, image_path, _, _, _ = page_resources(selected_page())
+        return send_file(image_path)
 
     @app.route("/heatmap/obj.png")
     def hm_obj():
+        _, _, _, hmaps, _ = page_resources(selected_page())
         if hmaps is None:
             abort(404)
         return Response(hmaps.png("obj"), mimetype="image/png")
 
     @app.route("/heatmap/verified.png")
     def hm_verified():
+        _, _, _, hmaps, _ = page_resources(selected_page())
         if hmaps is None or not hmaps.has_dense and not hmaps.has_cands:
             abort(404)
         return Response(hmaps.png("verified"), mimetype="image/png")
 
     @app.route("/heatmap/class/<int:cidx>.png")
     def hm_class(cidx):
+        _, _, _, hmaps, _ = page_resources(selected_page())
         if hmaps is None or cidx < 0 or cidx >= len(hmaps.classes) or not hmaps.has_dense and not hmaps.has_cands:
             abort(404)
         return Response(hmaps.png("cls", cidx), mimetype="image/png")
 
-    extra = f", heatmap {hm_path.name}" if hmaps is not None else ""
-    print(f"serving {dj.name} ({len(recs)} detections over {image.name}{extra}) on http://127.0.0.1:{a.port}/",
-          file=sys.stderr)
+    if manifest:
+        print(f"serving {len(usable_rows)} PDF pages from {dj} on http://127.0.0.1:{a.port}/", file=sys.stderr)
+    else:
+        recs, image_path, hm_path, hmaps, _ = page_resources(None)
+        extra = f", heatmap {hm_path.name}" if hmaps is not None else ""
+        print(f"serving {dj.name} ({len(recs)} detections over {image_path.name}{extra}) "
+              f"on http://127.0.0.1:{a.port}/", file=sys.stderr)
     open_browser(a.port)
     app.run(host="127.0.0.1", port=a.port)
 

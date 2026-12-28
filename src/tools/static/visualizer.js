@@ -69,6 +69,18 @@ for (let i = 0; i < C.length; i++) {                  // one checkbox per class,
 function all(v) { for (let i = 0; i < C.length; i++) { checks[i].checked = v; on(i, v); } }
 document.getElementById('on').onclick = () => all(true);
 document.getElementById('off').onclick = () => all(false);
+let lastToggledClasses = [];
+document.getElementById('toggleSelected').onclick = () => {
+  const selected = C.map((_, i) => i).filter(i => checks[i].checked);
+  const group = selected.length ? selected : lastToggledClasses;
+  if (!group.length) return;
+  const show = group.every(i => !visible[i]);
+  group.forEach(i => {
+    checks[i].checked = show;
+    on(i, show);
+  });
+  lastToggledClasses = group;
+};
 
 // toggle the score image under the boxes / heatmap (keeps its layout space so overlays stay aligned)
 const imgToggle = document.getElementById('imgToggle');
@@ -88,6 +100,7 @@ const zoomRange = document.getElementById('zoomRange'), zoomV = document.getElem
 const zoomIn = document.getElementById('zoomIn'), zoomOut = document.getElementById('zoomOut');
 const ZMIN = 0.25, ZMAX = 4;
 let zoom = 1;
+const pageParams = new URLSearchParams(location.search);
 
 function setZoom(z, cx, cy) {
   z = Math.min(ZMAX, Math.max(ZMIN, z));
@@ -113,6 +126,48 @@ zoomIn.onclick = () => zoomBy(1.25);
 zoomOut.onclick = () => zoomBy(0.8);
 document.getElementById('zoomFit').onclick = () => setZoom(1);
 zoomRange.oninput = (e) => setZoom(Number(e.target.value) / 100);
+
+function viewportAnchor() {
+  const sr = stage.getBoundingClientRect(), pr = pane.getBoundingClientRect();
+  const x = pr.left + pane.clientWidth / 2, y = pr.top + pane.clientHeight / 2;
+  return {
+    x: sr.width ? Math.max(0, Math.min(1, (x - sr.left) / sr.width)) : 0.5,
+    y: sr.height ? Math.max(0, Math.min(1, (y - sr.top) / sr.height)) : 0.5,
+  };
+}
+
+function goPage(n) {
+  if (!DATA.page_nav || !n) return;
+  const anchor = viewportAnchor(), url = new URL(location.href);
+  url.searchParams.set('page', n);
+  url.searchParams.set('zoom', zoom.toFixed(3));
+  url.searchParams.set('view_x', anchor.x.toFixed(5));
+  url.searchParams.set('view_y', anchor.y.toFixed(5));
+  location.href = url.pathname + url.search;
+}
+
+function restorePageView() {
+  if (!DATA.page_nav) return;
+  const z = Number(pageParams.get('zoom'));
+  if (Number.isFinite(z) && z >= ZMIN && z <= ZMAX) setZoom(z);
+  if (!pageParams.has('view_x') || !pageParams.has('view_y')) return;
+  const x = Number(pageParams.get('view_x')), y = Number(pageParams.get('view_y'));
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const sr = stage.getBoundingClientRect(), pr = pane.getBoundingClientRect();
+  pane.scrollLeft += sr.left + Math.max(0, Math.min(1, x)) * sr.width -
+    (pr.left + pane.clientWidth / 2);
+  pane.scrollTop += sr.top + Math.max(0, Math.min(1, y)) * sr.height -
+    (pr.top + pane.clientHeight / 2);
+}
+
+const pageSelect = document.getElementById('pageSelect');
+if (pageSelect) pageSelect.onchange = () => goPage(Number(pageSelect.value));
+const pagePrev = document.getElementById('pagePrev'), pageNext = document.getElementById('pageNext');
+if (pagePrev) pagePrev.onclick = () => goPage(Number(pagePrev.dataset.page));
+if (pageNext) pageNext.onclick = () => goPage(Number(pageNext.dataset.page));
+const pageForm = document.querySelector('.pageNav');
+if (pageForm) pageForm.onsubmit = (e) => e.preventDefault();
+
 pane.addEventListener('wheel', (e) => {
   if (!e.ctrlKey && !e.metaKey) return;
   e.preventDefault();
@@ -125,6 +180,12 @@ addEventListener('keydown', (e) => {
   if (e.key === '+' || e.key === '=') { zoomBy(1.25); e.preventDefault(); }
   else if (e.key === '-' || e.key === '_') { zoomBy(0.8); e.preventDefault(); }
   else if (e.key === '0') { setZoom(1); e.preventDefault(); }
+  else if (DATA.page_nav && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    const pages = DATA.page_nav.pages.filter(p => !p.error).map(p => p.page);
+    const i = pages.indexOf(DATA.page_nav.current), j = i + (e.key === 'ArrowRight' ? 1 : -1);
+    if (j >= 0 && j < pages.length) goPage(pages[j]);
+    e.preventDefault();
+  }
 });
 zoomOut.disabled = false;
 
@@ -157,9 +218,10 @@ function lut(name) {
 
 function hmUrl() {
   if (!HM) return null;
-  if (HM.mode === 'obj') return '/heatmap/obj.png';
-  if (HM.mode === 'verified') return '/heatmap/verified.png';
-  return '/heatmap/class/' + HM.cls + '.png';
+  const page = DATA.page_nav ? '?page=' + DATA.page_nav.current : '';
+  if (HM.mode === 'obj') return '/heatmap/obj.png' + page;
+  if (HM.mode === 'verified') return '/heatmap/verified.png' + page;
+  return '/heatmap/class/' + HM.cls + '.png' + page;
 }
 
 function hmLabel() {
@@ -289,4 +351,5 @@ if (HMD && HM) {
   addEventListener('resize', resizeHM);
 }
 
-if (img.complete) { draw(); loadHM(); } else img.addEventListener('load', () => { draw(); loadHM(); });
+function readyImage() { draw(); loadHM(); restorePageView(); }
+if (img.complete) readyImage(); else img.addEventListener('load', readyImage);

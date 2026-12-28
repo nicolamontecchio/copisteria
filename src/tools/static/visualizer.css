@@ -2,6 +2,9 @@
 body { margin:0; font:13px system-ui, sans-serif; background:var(--bg); color:var(--fg); }
 header { padding:8px 14px; border-bottom:1px solid #ddd; }
 header b { font-size:15px }  header span { color:var(--muted); margin-left:12px }
+.pageNav { display:inline-flex; align-items:center; gap:8px; margin-left:18px; }
+.pageNav select { font:12px system-ui; max-width:110px; }
+.pageNav button { font:12px system-ui; }
 .wrap { display:flex; height:calc(100vh - 42px); }
 #pane { flex:1; overflow:auto; }
 #stage { position:relative; display:block; width:100%; min-width:0; margin:0 auto; }

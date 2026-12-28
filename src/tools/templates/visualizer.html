@@ -3,8 +3,19 @@
 <title>copisteria detections {{ title }}</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='visualizer.css') }}"></head><body>
 <header><b>{{ title }}</b><span>{{ n }} detections, {{ m }} classes &mdash; hover a box for class and
-confidence</span></header>
-<div class="wrap"><div id="pane"><div id="stage"><img id="img" src="/image"><canvas id="hm"></canvas><svg id="ov"></svg></div></div>
+ confidence</span>
+{% if data.get('page_nav') %}<form class="pageNav" action="/">
+  <button type="button" id="pagePrev" data-page="{{ prev_page or '' }}"
+    {% if not prev_page %}disabled{% endif %}>previous</button>
+  <label>Page <select id="pageSelect" name="page">
+    {% for p in data.page_nav.pages %}<option value="{{ p.page }}" {% if p.page == page_no %}selected{% endif %}
+      {% if p.error %}disabled{% endif %}>{{ p.page }}{% if p.error %} (failed){% endif %}</option>{% endfor %}
+  </select> / {{ data.page_nav.total }}</label>
+  <button type="button" id="pageNext" data-page="{{ next_page or '' }}"
+    {% if not next_page %}disabled{% endif %}>next</button>
+</form>{% endif %}
+</header>
+<div class="wrap"><div id="pane"><div id="stage"><img id="img" src="/image{% if page_no %}?page={{ page_no }}{% endif %}"><canvas id="hm"></canvas><svg id="ov"></svg></div></div>
 <div id="side">
 <div class="viewrow"><button id="imgToggle" title="hide or show the score image">hide score image</button></div>
 <div id="zoomPanel">
@@ -39,7 +50,8 @@ confidence</span></header>
   <div id="hmInfo"></div>
 </div>
 {% endif %}
-<div class="all"><button id="on">show all</button><button id="off">hide all</button></div>
+<div class="all"><button id="on">show all</button><button id="off">hide all</button>
+  <button id="toggleSelected" title="toggle visibility of checked classes">toggle selected</button></div>
 <div id="boxes"></div></div></div>
 <div id="tip"></div>
 <script>const DATA = {{ data | tojson }};</script>

@@ -1,12 +1,11 @@
-"""Run the copista symbol detector over one page image and write its detections as a JSON file.
+"""Run the copista symbol detector over a page image or selected pages of a PDF.
 
     python src/tools/detector.py page.png --out detections.json
+    python src/tools/detector.py --pdf score.pdf --pages 1-4,7 --out out/score --heatmap
 
-The page is read the way the reader reads it: the staff space from the ink, checked against the measure boxes of a
-first read at 2048 px, then a run at the size that puts that staff space at 10.6 px (this page: 1760 px). Nothing
-is cached beside the page; the detections go only to ``--out``, whose path is checked (not a directory, its
-parent exists) before the detector runs. The detector in use is the default copista-28m, or the one
-COPISTERIA_DETECTOR names (see paths.detector); a run of the test page gives these records.
+For an image, ``--out`` is one JSON file. For a PDF, it is an output directory containing a page image,
+JSON and optional heatmap per page, plus ``manifest.json`` for the visualizer. The detector in use is the
+default copista-28m, or the one COPISTERIA_DETECTOR names (see paths.detector).
 
 Output format: a JSON object with two keys:
 
@@ -52,6 +51,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,6 +66,129 @@ from PIL import Image
 
 from copisteria.detect import Detector, imgsz_for, measure_space, staff_space
 from copisteria.vocab import family
+
+
+def parse_pages(spec: str | None, count: int) -> list[int]:
+    """Parse 1-based page selections such as '1-4,7' (None means every page)."""
+    if spec is None:
+        return list(range(1, count + 1))
+    pages: set[int] = set()
+    try:
+        for item in spec.split(","):
+            match = re.fullmatch(r"\s*(\d+)(?:-(\d+))?\s*", item)
+            if not match:
+                raise ValueError
+            first, last = int(match[1]), int(match[2] or match[1])
+            if first < 1 or last < first or last > count:
+                raise ValueError
+            pages.update(range(first, last + 1))
+    except ValueError:
+        raise ValueError(f"invalid page selection {spec!r}; use numbers/ranges within 1-{count}") from None
+    return sorted(pages)
+
+
+def pdf_page_count(pdf: Path) -> int:
+    """Read page count with Poppler when present, otherwise Ghostscript."""
+    pdfinfo = shutil.which("pdfinfo")
+    if pdfinfo:
+        result = subprocess.run([pdfinfo, str(pdf)], check=True, capture_output=True, text=True)
+        match = re.search(r"^Pages:\s+(\d+)\s*$", result.stdout, re.M)
+        if match:
+            return int(match[1])
+    gs = shutil.which("gs")
+    if not gs:
+        raise RuntimeError("PDF input needs Ghostscript (gs) or Poppler utilities")
+    literal = str(pdf.resolve()).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    cmd = [gs, "-q", "-dNODISPLAY", f"--permit-file-read={pdf.resolve()}",
+           "-c", f"({literal}) (r) file runpdfbegin pdfpagecount = quit"]
+    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    return int(result.stdout.strip().splitlines()[-1])
+
+
+def render_pdf_page(pdf: Path, page_no: int, pages_dir: Path) -> Path:
+    """Use the scan extractor when available, with Ghostscript as a portable rasterizer fallback."""
+    from copisteria.vision.page.scan import from_pdf
+
+    stem = f"{re.sub(r'[^A-Za-z0-9]+', '_', pdf.stem).strip('_')}_p{page_no:03d}"
+    png = pages_dir / f"{stem}.png"
+    if png.is_file():
+        return png
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        page = from_pdf(pdf, page_no, pages_dir)
+        if page.path != png:
+            shutil.copyfile(page.path, png)
+        return png
+    except FileNotFoundError as e:
+        if "poppler-utils" not in str(e) and "pdfimages" not in str(e):
+            raise
+    gs = shutil.which("gs")
+    if not gs:
+        raise RuntimeError("PDF rendering needs Poppler utilities or Ghostscript (gs)")
+    subprocess.run([gs, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pnggray", "-r300",
+                    f"-dFirstPage={page_no}", f"-dLastPage={page_no}",
+                    f"-sOutputFile={png}", str(pdf)], check=True)
+    if not png.is_file():
+        raise RuntimeError(f"Ghostscript did not render PDF page {page_no}")
+    return png
+
+
+def detect_pdf(pdf: Path, out: Path, page_spec: str | None, with_heatmaps: bool, force: bool = False) -> int:
+    """Run the single-page detector over selected PDF pages and write a relative-path manifest."""
+    from PIL import Image
+
+    if not pdf.is_file():
+        raise FileNotFoundError(f"{pdf}: no such PDF")
+    out.mkdir(parents=True, exist_ok=True)
+    count = pdf_page_count(pdf)
+    selected = parse_pages(page_spec, count)
+    rows = []
+    failures = 0
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", pdf.stem).strip("_")
+    for page_no in selected:
+        stem = f"{prefix}_p{page_no:03d}"
+        row = {"page": page_no, "image": f"pages/{stem}.png", "detections": f"{stem}.json"}
+        if with_heatmaps:
+            row["heatmap"] = f"{stem}.heatmap.npz"
+        image_path = out / row["image"]
+        det_path = out / row["detections"]
+        hm_path = out / row["heatmap"] if with_heatmaps else None
+        try:
+            if force or not image_path.is_file():
+                image_path = render_pdf_page(pdf, page_no, out / "pages")
+            complete = det_path.is_file() and (hm_path is None or hm_path.is_file())
+            if force or not complete:
+                if hm_path:
+                    (dets, maps), imgsz = detect(image_path, want_maps=True)
+                    with Image.open(image_path) as im:
+                        extra = {"imgsz": imgsz, "page_w": im.width, "page_h": im.height,
+                                 "input_path": str(image_path.resolve())}
+                    save_heatmaps(hm_path, maps, extra)
+                    payload = {"detection": dets, "input_path": str(image_path.resolve()),
+                               "heatmap": str(hm_path.resolve())}
+                else:
+                    dets, imgsz = detect(image_path)
+                    payload = {"detection": dets, "input_path": str(image_path.resolve())}
+                det_path.write_text(json.dumps(payload, indent=2))
+                row["imgsz"], row["n_detections"] = imgsz, len(dets)
+            else:
+                payload = json.loads(det_path.read_text())
+                row["n_detections"] = len(payload.get("detection", []))
+            with Image.open(image_path) as im:
+                row["width"], row["height"] = im.size
+            row["error"] = None
+            print(f"page {page_no}/{count}: {row['n_detections']} detections -> {det_path}", file=sys.stderr)
+        except Exception as e:
+            failures += 1
+            row["error"] = str(e)
+            print(f"page {page_no}/{count}: ERROR: {e}", file=sys.stderr)
+        rows.append(row)
+        manifest = {"kind": "copisteria.detector.pages", "version": 1,
+                    "pdf": str(pdf.resolve()), "page_count": count, "pages": rows}
+        (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    print(f"processed {len(selected) - failures}/{len(selected)} selected pages ({count} total); "
+          f"manifest: {out / 'manifest.json'}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 def _forward(det: Detector, arr):
@@ -191,10 +316,23 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Run the copista symbol detector over a page image and write its "
                                              "detections as JSON (the format of the reader's "
                                              "<stem>.dets_v7_<imgsz>.json cache).")
-    ap.add_argument("image", help="the page to run the detector over (png)")
+    ap.add_argument("image", nargs="?", help="one page image")
+    ap.add_argument("--pdf", help="run over selected pages of a PDF")
+    ap.add_argument("--pages", help="PDF pages, e.g. 1-4,7 (default: all)")
     ap.add_argument("--out", "-o", required=True, help="where to write the detections JSON")
-    ap.add_argument("--heatmap", metavar="NPZ", help="also write the objectness / per-class proposal heatmaps here")
+    ap.add_argument("--heatmap", nargs="?", const=True, metavar="NPZ",
+                    help="write heatmaps; in PDF mode use --heatmap without a path")
+    ap.add_argument("--force", action="store_true", help="rerun existing PDF page outputs")
     a = ap.parse_args(argv)
+
+    if bool(a.image) == bool(a.pdf):
+        ap.error("provide exactly one page image or --pdf")
+    if a.pdf:
+        if a.heatmap not in (None, True):
+            ap.error("PDF mode writes per-page heatmaps; use --heatmap without a path")
+        return detect_pdf(Path(a.pdf), Path(a.out), a.pages, a.heatmap is True, a.force)
+    if a.pages is not None or a.force or a.heatmap is True:
+        ap.error("--pages and --force require --pdf; --heatmap needs a path for image mode")
 
     png = Path(a.image)
     out = Path(a.out)
@@ -229,4 +367,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)
