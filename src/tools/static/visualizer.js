@@ -7,7 +7,7 @@ const NS = 'http://www.w3.org/2000/svg';
 const ov = document.getElementById('ov'), tip = document.getElementById('tip'), img = document.getElementById('img');
 const stage = document.getElementById('stage');
 const UI_STATE_KEY = DATA.page_nav ? 'copisteria.visualizer.ui:' + DATA.page_nav.manifest : null;
-const rects = {}, checks = {}, visible = [];           // per class: its rects, its checkbox, shown?
+const rects = {}, checks = {}, visible = [], rectByDetection = []; // per-class controls and source-order box refs
 for (let i = 0; i < C.length; i++) visible[i] = true;
 let hot = null;
 
@@ -19,33 +19,53 @@ function syncOv() {                                   // hide the whole overlay 
 
 function draw() {
   ov.setAttribute('viewBox', '0 0 ' + img.naturalWidth + ' ' + img.naturalHeight);
-  for (const s of S) {
+  for (let di = 0; di < S.length; di++) {
+    const s = S[di];
     const r = document.createElementNS(NS, 'rect');
     r.setAttribute('x', s[2]); r.setAttribute('y', s[3]);
     r.setAttribute('width', s[4] - s[2]); r.setAttribute('height', s[5] - s[3]);
     r.setAttribute('stroke', P[s[0]]);
     if (!visible[s[0]]) r.style.display = 'none';
-    r.addEventListener('mouseenter', () => show(r, s));
-    r.addEventListener('mouseleave', hide);
     ov.appendChild(r);
+    rectByDetection[di] = r;
     (rects[s[0]] = rects[s[0]] || []).push(r);
   }
   syncOv();
 }
 
-function show(r, s) {                                 // class and confidence, beside the box
-  if (hot) hot.setAttribute('stroke-width', 2);
-  hot = r; r.setAttribute('stroke-width', 4);
-  tip.dataset.src = 'box';
-  tip.textContent = C[s[0]] + '   conf ' + s[1];
-  tip.style.display = 'block';
-  const b = r.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
-  let x = b.right + 6;  if (x + w > innerWidth - 4) x = Math.max(4, b.left - w - 6);
-  let y = Math.max(4, b.top);  if (y + h > innerHeight - 4) y = innerHeight - h - 4;
-  tip.style.left = x + 'px';  tip.style.top = y + 'px';
+function clearHot() {
+  if (!hot) return;
+  hot.setAttribute('stroke-width', 2);
+  hot.style.fill = 'none';
+  hot.style.fillOpacity = '';
+  hot = null;
 }
 
-function hide() { tip.style.display = 'none'; tip.dataset.src = ''; if (hot) { hot.setAttribute('stroke-width', 2); hot = null; } }
+function hide() { tip.style.display = 'none'; tip.dataset.src = ''; clearHot(); }
+
+function placeTip(clientX, clientY) {
+  tip.style.display = 'block';
+  let x = clientX + 12, y = clientY + 12;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  if (x + w > innerWidth - 4) x = Math.max(4, clientX - w - 12);
+  if (y + h > innerHeight - 4) y = Math.max(4, clientY - h - 12);
+  tip.style.left = x + 'px'; tip.style.top = y + 'px';
+}
+
+function showMatches(matches, clientX, clientY) {
+  matches.sort((a, b) => a.area - b.area);
+  const best = matches[0];
+  if (hot !== best.rect) {
+    clearHot();
+    hot = best.rect;
+    hot.setAttribute('stroke-width', 4);
+    hot.style.fill = P[best.sym[0]];
+    hot.style.fillOpacity = '0.12';
+  }
+  tip.dataset.src = 'box';
+  tip.textContent = matches.map(m => C[m.sym[0]] + ' ' + Number(m.sym[1]).toFixed(3)).join('\n');
+  placeTip(clientX, clientY);
+}
 function on(i, v) {
   visible[i] = !!v;
   if (!v) hide();
@@ -350,6 +370,30 @@ function hmValueAt(clientX, clientY) {
   return {cx, cy, val: hmCur.grid[cy * hmCur.cw + cx] / 255};
 }
 
+pane.addEventListener('mousemove', (e) => {
+  const b = img.getBoundingClientRect();
+  if (img.naturalWidth && e.clientX >= b.left && e.clientX <= b.right &&
+      e.clientY >= b.top && e.clientY <= b.bottom) {
+    const x = (e.clientX - b.left) / b.width * img.naturalWidth;
+    const y = (e.clientY - b.top) / b.height * img.naturalHeight;
+    const matches = [];
+    for (let si = 0; si < S.length; si++) {
+      const sym = S[si];
+      if (!visible[sym[0]] || x < sym[2] || x > sym[4] || y < sym[3] || y > sym[5]) continue;
+      matches.push({sym, rect: rectByDetection[si],
+        area: Math.max(0, sym[4] - sym[2]) * Math.max(0, sym[5] - sym[3])});
+    }
+    if (matches.length) { showMatches(matches, e.clientX, e.clientY); return; }
+  }
+  clearHot();
+  const v = hmValueAt(e.clientX, e.clientY);
+  if (!v) { if (tip.dataset.src) hide(); return; }
+  tip.dataset.src = 'hm';
+  tip.textContent = hmLabel() + '   p ' + v.val.toFixed(3) + '   cell ' + v.cx + ',' + v.cy;
+  placeTip(e.clientX, e.clientY);
+});
+pane.addEventListener('mouseleave', hide);
+
 if (HMD && HM) {
   const mode = document.getElementById('hmMode'), sel = document.getElementById('hmClass');
   for (let i = 0; i < HMD.classes.length; i++) {
@@ -388,20 +432,6 @@ if (HMD && HM) {
     document.getElementById('hmThrV').textContent = HM.thr.toFixed(2); paintHM();
   };
   document.getElementById('hmCmap').onchange = (e) => { HM.cmap = e.target.value; paintHM(); };
-  stage.addEventListener('mousemove', (e) => {
-    if (hot) return;
-    const v = hmValueAt(e.clientX, e.clientY);
-    if (!v) { if (tip.dataset.src === 'hm') hide(); return; }
-    tip.dataset.src = 'hm';
-    tip.textContent = hmLabel() + '   p ' + v.val.toFixed(3) + '   cell ' + v.cx + ',' + v.cy;
-    tip.style.display = 'block';
-    let x = e.clientX + 12, y = e.clientY + 12;
-    const w = tip.offsetWidth, h = tip.offsetHeight;
-    if (x + w > innerWidth - 4) x = Math.max(4, e.clientX - w - 12);
-    if (y + h > innerHeight - 4) y = Math.max(4, e.clientY - h - 12);
-    tip.style.left = x + 'px'; tip.style.top = y + 'px';
-  });
-  stage.addEventListener('mouseleave', () => { if (tip.dataset.src === 'hm') hide(); });
   addEventListener('resize', resizeHM);
 }
 
