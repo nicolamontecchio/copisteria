@@ -299,6 +299,7 @@ def main(argv=None):
         page_no = int(row["page"]) if row else None
         nav_pages = [{"page": int(r["page"]), "error": r.get("error")} for r in page_rows] if manifest else []
         data["page_nav"] = {"current": page_no, "pages": nav_pages,
+                            "manifest": str(dj.resolve()),
                             "total": int(manifest.get("page_count", len(nav_pages)))} if manifest else None
         available = [p["page"] for p in nav_pages if not p["error"]]
         page_i = available.index(page_no) if page_no in available else 0

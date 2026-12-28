@@ -6,6 +6,7 @@ const S = DATA.syms, C = DATA.classes, P = DATA.cols, K = DATA.counts;
 const NS = 'http://www.w3.org/2000/svg';
 const ov = document.getElementById('ov'), tip = document.getElementById('tip'), img = document.getElementById('img');
 const stage = document.getElementById('stage');
+const UI_STATE_KEY = DATA.page_nav ? 'copisteria.visualizer.ui:' + DATA.page_nav.manifest : null;
 const rects = {}, checks = {}, visible = [];           // per class: its rects, its checkbox, shown?
 for (let i = 0; i < C.length; i++) visible[i] = true;
 let hot = null;
@@ -138,12 +139,65 @@ function viewportAnchor() {
 
 function goPage(n) {
   if (!DATA.page_nav || !n) return;
+  saveUIState();
   const anchor = viewportAnchor(), url = new URL(location.href);
   url.searchParams.set('page', n);
   url.searchParams.set('zoom', zoom.toFixed(3));
   url.searchParams.set('view_x', anchor.x.toFixed(5));
   url.searchParams.set('view_y', anchor.y.toFixed(5));
   location.href = url.pathname + url.search;
+}
+
+function saveUIState() {
+  if (!UI_STATE_KEY) return;
+  const state = {
+    hiddenClasses: C.filter((_, i) => !visible[i]),
+    lastToggledClasses: lastToggledClasses.map(i => C[i]),
+    imageShown: imgShown,
+  };
+  if (HM && HMD) {
+    state.heatmap = {
+      on: HM.on, mode: HM.mode, className: HMD.classes[HM.cls],
+      opacity: HM.opacity, gamma: HM.gamma, thr: HM.thr, cmap: HM.cmap,
+    };
+  }
+  try { sessionStorage.setItem(UI_STATE_KEY, JSON.stringify(state)); } catch (_) {}
+}
+
+function restoreUIState() {
+  if (!UI_STATE_KEY) return;
+  let state;
+  try { state = JSON.parse(sessionStorage.getItem(UI_STATE_KEY) || 'null'); } catch (_) { return; }
+  if (!state) return;
+  const hidden = new Set(state.hiddenClasses || []);
+  C.forEach((name, i) => {
+    if (hidden.has(name)) { checks[i].checked = false; on(i, false); }
+  });
+  lastToggledClasses = (state.lastToggledClasses || [])
+    .map(name => C.indexOf(name)).filter(i => i >= 0);
+  if (typeof state.imageShown === 'boolean') setImgShown(state.imageShown);
+  if (!HM || !HMD || !state.heatmap) return;
+  const h = state.heatmap;
+  HM.on = h.on !== false;
+  HM.mode = ['obj', 'verified', 'class'].includes(h.mode) ? h.mode : 'obj';
+  if (!HMD.has_verified && HM.mode !== 'obj') HM.mode = 'obj';
+  const classIndex = HMD.classes.indexOf(h.className);
+  HM.cls = classIndex >= 0 ? classIndex : 0;
+  HM.opacity = Math.max(0, Math.min(1, Number(h.opacity) || 0));
+  HM.gamma = Math.max(0.1, Math.min(3, Number(h.gamma) || 0.6));
+  HM.thr = Math.max(0, Math.min(1, Number(h.thr) || 0));
+  HM.cmap = ['inferno', 'viridis', 'magma', 'gray'].includes(h.cmap) ? h.cmap : 'inferno';
+  document.getElementById('hmOn').checked = HM.on;
+  document.getElementById('hmMode').value = HM.mode;
+  document.getElementById('hmClass').value = HM.cls;
+  document.getElementById('hmOpacity').value = Math.round(HM.opacity * 100);
+  document.getElementById('hmOpacityV').textContent = Math.round(HM.opacity * 100) + '%';
+  document.getElementById('hmGamma').value = Math.round(HM.gamma * 100);
+  document.getElementById('hmGammaV').textContent = HM.gamma.toFixed(2);
+  document.getElementById('hmThr').value = Math.round(HM.thr * 100);
+  document.getElementById('hmThrV').textContent = HM.thr.toFixed(2);
+  document.getElementById('hmCmap').value = HM.cmap;
+  updateHMInfo();
 }
 
 function restorePageView() {
@@ -351,5 +405,6 @@ if (HMD && HM) {
   addEventListener('resize', resizeHM);
 }
 
+restoreUIState();
 function readyImage() { draw(); loadHM(); restorePageView(); }
 if (img.complete) readyImage(); else img.addEventListener('load', readyImage);
