@@ -246,7 +246,7 @@ zoomOut.disabled = false;
 // ------------------------------------------------------------------------------------------------------ heatmap
 const HMD = DATA.heatmap || null;
 const hmCanvas = document.getElementById('hm');
-let HM = HMD ? {mode: 'obj', cls: 0, on: true, opacity: 0.65, gamma: 0.6, thr: 0.0, cmap: 'inferno'} : null;
+let HM = HMD ? {mode: 'obj', cls: 0, on: false, opacity: 0.65, gamma: 0.6, thr: 0.0, cmap: 'inferno'} : null;
 let hmCur = null, hmReq = 0;
 const hmCache = {};
 
