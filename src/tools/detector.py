@@ -87,6 +87,11 @@ def parse_pages(spec: str | None, count: int) -> list[int]:
     return sorted(pages)
 
 
+def _pdf_page_stem(pdf: Path, page_no: int) -> str:
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", pdf.stem).strip("_")
+    return f"{prefix}_p{page_no:03d}"
+
+
 def pdf_page_count(pdf: Path) -> int:
     """Read page count with Poppler when present, otherwise Ghostscript."""
     pdfinfo = shutil.which("pdfinfo")
@@ -109,8 +114,7 @@ def render_pdf_page(pdf: Path, page_no: int, pages_dir: Path) -> Path:
     """Use the scan extractor when available, with Ghostscript as a portable rasterizer fallback."""
     from copisteria.vision.page.scan import from_pdf
 
-    stem = f"{re.sub(r'[^A-Za-z0-9]+', '_', pdf.stem).strip('_')}_p{page_no:03d}"
-    png = pages_dir / f"{stem}.png"
+    png = pages_dir / f"{_pdf_page_stem(pdf, page_no)}.png"
     if png.is_file():
         return png
     pages_dir.mkdir(parents=True, exist_ok=True)
@@ -135,8 +139,6 @@ def render_pdf_page(pdf: Path, page_no: int, pages_dir: Path) -> Path:
 
 def detect_pdf(pdf: Path, out: Path, page_spec: str | None, with_heatmaps: bool, force: bool = False) -> int:
     """Run the single-page detector over selected PDF pages and write a relative-path manifest."""
-    from PIL import Image
-
     if not pdf.is_file():
         raise FileNotFoundError(f"{pdf}: no such PDF")
     out.mkdir(parents=True, exist_ok=True)
@@ -144,9 +146,8 @@ def detect_pdf(pdf: Path, out: Path, page_spec: str | None, with_heatmaps: bool,
     selected = parse_pages(page_spec, count)
     rows = []
     failures = 0
-    prefix = re.sub(r"[^A-Za-z0-9]+", "_", pdf.stem).strip("_")
     for page_no in selected:
-        stem = f"{prefix}_p{page_no:03d}"
+        stem = _pdf_page_stem(pdf, page_no)
         row = {"page": page_no, "image": f"pages/{stem}.png", "detections": f"{stem}.json"}
         if with_heatmaps:
             row["heatmap"] = f"{stem}.heatmap.npz"
@@ -253,7 +254,6 @@ def run_array_maps(det: Detector, arr, s: float, conf: float = 0.05, map_thresh:
                   "scale": float(s), "classes": list(det.classes)}
     if "obj" in o and o["obj"] is not None:
         obj = torch.sigmoid(o["obj"][0, 0].float()).cpu().numpy().astype(np.float16)
-        sh, sw = obj.shape
         valid = np.zeros_like(obj, dtype=np.bool_)
         valid[:math.ceil(h2 / maps["stride"]), :math.ceil(w2 / maps["stride"])] = True
         maps["obj"] = np.where(valid, obj, np.float16(0))
@@ -288,19 +288,21 @@ def detect(png: Path, want_maps: bool = False):
     page = from_png(png)
     ink = find_staves(page.image()).spacing
     det = Detector()
-    im = Image.open(png)
-    arr, s = det.prepare(im, 2048)
-    if want_maps:
-        first, first_maps = run_array_maps(det, arr, s)
-    else:
-        first = det.run_array(arr, s)
-    imgsz = imgsz_for(staff_space(ink, measure_space(first)), max(im.width, im.height))
-    if imgsz == 2048:
-        return ((first, first_maps) if want_maps else first), imgsz
-    arr, s = det.prepare(im, imgsz)
-    if not want_maps:
-        return det.run_array(arr, s), imgsz
-    return run_array_maps(det, arr, s), imgsz
+
+    def run(arr, scale):
+        if want_maps:
+            return run_array_maps(det, arr, scale)
+        return det.run_array(arr, scale)
+
+    with Image.open(png) as im:
+        arr, s = det.prepare(im, 2048)
+        result = run(arr, s)
+        dets = result[0] if want_maps else result
+        imgsz = imgsz_for(staff_space(ink, measure_space(dets)), max(im.width, im.height))
+        if imgsz != 2048:
+            arr, s = det.prepare(im, imgsz)
+            result = run(arr, s)
+        return result, imgsz
 
 
 def save_heatmaps(path: Path, maps: dict, extra: dict) -> None:
