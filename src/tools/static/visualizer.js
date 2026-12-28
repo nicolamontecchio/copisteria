@@ -70,6 +70,18 @@ function all(v) { for (let i = 0; i < C.length; i++) { checks[i].checked = v; on
 document.getElementById('on').onclick = () => all(true);
 document.getElementById('off').onclick = () => all(false);
 
+// toggle the score image under the boxes / heatmap (keeps its layout space so overlays stay aligned)
+const imgToggle = document.getElementById('imgToggle');
+let imgShown = true;
+function setImgShown(v) {
+  imgShown = !!v;
+  img.style.visibility = imgShown ? 'visible' : 'hidden';
+  imgToggle.textContent = imgShown ? 'hide score image' : 'show score image';
+  imgToggle.setAttribute('aria-pressed', String(!imgShown));
+}
+imgToggle.onclick = () => setImgShown(!imgShown);
+setImgShown(true);
+
 // --------------------------------------------------------------------------------------------------------- zoom
 const pane = document.getElementById('pane');
 const zoomRange = document.getElementById('zoomRange'), zoomV = document.getElementById('zoomV');

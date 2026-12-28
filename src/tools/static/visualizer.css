@@ -12,6 +12,8 @@ rect { fill:none; stroke-width:2; vector-effect:non-scaling-stroke; pointer-even
 #side { width:260px; overflow:auto; border-left:1px solid #ddd; padding:8px 10px; flex:none }
 #side .all { display:flex; gap:8px; margin-bottom:8px }
 #side button { font:12px system-ui; }
+.viewrow { margin-bottom:10px; }
+.viewrow button { width:100%; padding:4px 8px; }
 #zoomPanel { border-bottom:1px solid #ddd; padding-bottom:10px; margin-bottom:10px; }
 #zoomPanel h4 { margin:0 0 6px; font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
 #zoomPanel .row { display:flex; align-items:center; gap:6px; margin:5px 0; font-size:12px; }
